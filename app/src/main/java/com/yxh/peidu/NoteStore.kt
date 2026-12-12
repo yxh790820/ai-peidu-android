@@ -11,7 +11,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.UUID
 
 /**
  * 存笔记：往用户在 SAF 里选的目录追加当天 $date.md，截图写进 attachments/。
@@ -23,7 +23,6 @@ object NoteStore {
     private const val PREFS = "peidu"
     private const val KEY_URI = "note_tree_uri"
     private const val KEY_NAME = "note_tree_name"
-    private val io = Executors.newSingleThreadExecutor()
 
     fun hasDir(ctx: Context): Boolean = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         .getString(KEY_URI, null) != null
@@ -64,6 +63,7 @@ object NoteStore {
      * payload: {text, question, answer, service, prompt, image(dataURL 或空)}
      * 返回 "OK:说明" 或 "ERR:原因"
      */
+    @Synchronized
     fun save(ctx: Context, payload: String): String {
         return try {
             val p = JSONObject(payload)
@@ -76,6 +76,8 @@ object NoteStore {
             val now = Date()
             val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
             val hhmm = SimpleDateFormat("HH:mm", Locale.US).format(now)
+            val mdName = "$date.md"
+            val doc = findOrCreateMd(ctx, tree, mdName) ?: return "ERR:建不了 $mdName"
 
             val sb = StringBuilder()
             sb.append("\n## ").append(hhmm).append(" 陪读 · ")
@@ -108,15 +110,8 @@ object NoteStore {
             sb.append("**问：** ").append(if (q.isEmpty()) "这段讲的什么？" else q).append("\n\n")
             sb.append(p.optString("answer", "").trim()).append("\n")
 
-            val mdName = "$date.md"
-            val doc = findOrCreateMd(ctx, tree, mdName) ?: return "ERR:建不了 $mdName"
-            val old = try {
-                ctx.contentResolver.openInputStream(doc.uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
-            } catch (e: Throwable) {
-                ""
-            }
-            ctx.contentResolver.openOutputStream(doc.uri, "wt")?.use { out ->
-                out.write((old + sb.toString()).toByteArray(Charsets.UTF_8))
+            ctx.contentResolver.openOutputStream(doc.uri, "wa")?.use { out ->
+                out.write(sb.toString().toByteArray(Charsets.UTF_8))
             } ?: return "ERR:写不进去"
 
             "OK:$mdName"
@@ -160,14 +155,30 @@ object NoteStore {
     ): String? {
         val comma = dataUrl.indexOf(',')
         if (comma < 0) return null
+        val mime = dataUrl.substring(5, comma).substringBefore(';').lowercase(Locale.ROOT)
+        val extension = when (mime) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            "image/avif" -> "avif"
+            else -> return null
+        }
         val bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT)
         val dir = tree.findFile("attachments")?.takeIf { it.isDirectory }
             ?: tree.createDirectory("attachments")
             ?: return null
-        val base = "${date.replace("-", "")}_${hhmm.replace(":", "")}.jpg"
-        dir.findFile(base)?.delete()
-        val f = dir.createFile("image/jpeg", base)
-        ctx.contentResolver.openOutputStream(f!!.uri)?.use { it.write(bytes) }
-        return f.name ?: base
+        val base = "${date.replace("-", "")}_${hhmm.replace(":", "")}_${UUID.randomUUID()}.$extension"
+        val file = dir.createFile(if (mime == "image/jpg") "image/jpeg" else mime, base) ?: return null
+        return try {
+            val stream = ctx.contentResolver.openOutputStream(file.uri) ?: error("附件无法写入")
+            stream.use { it.write(bytes) }
+            file.name ?: base
+        } catch (failure: Exception) {
+            runCatching { file.delete() }
+            throw failure
+        }
     }
 }

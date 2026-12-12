@@ -13,12 +13,13 @@ import java.util.concurrent.TimeUnit
  * payload: {base, key, model, messages:[{role,content}], params:{...}}
  * 回调：window.__onDelta / __onThink / __onDone / __onError
  */
-class LlmClient {
+class LlmClient(readTimeoutSeconds: Long = 300, callTimeoutSeconds: Long = 0) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(300, TimeUnit.SECONDS)
+        .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
         .build()
 
     private var call: Call? = null
@@ -49,10 +50,7 @@ class LlmClient {
         if (requestGeneration == generation) call = null
     }
 
-    fun run(act: MainActivity, requestId: Int, requestGeneration: Int, payload: String) {
-        fun emit(handler: String, text: String) {
-            act.js("window.$handler && window.$handler($requestId, ${JSONObject.quote(text)})")
-        }
+    fun run(requestGeneration: Int, payload: String, emit: (String, String) -> Unit) {
         fun error(text: String) = emit("__onError", text)
 
         val sb = StringBuilder()
@@ -101,19 +99,27 @@ class LlmClient {
                     return
                 }
                 val src = rb.source()
+                var complete = false
                 while (!src.exhausted()) {
                     val line = src.readUtf8Line() ?: break
                     if (line.isEmpty() || !line.startsWith("data:")) continue
                     val data = line.substring(5).trim()
-                    if (data == "[DONE]") break
+                    if (data == "[DONE]") {
+                        complete = true
+                        break
+                    }
                     val obj = try {
                         JSONObject(data)
                     } catch (e: Exception) {
                         continue
                     }
-                    val choices = obj.optJSONArray("choices") ?: continue
-                    if (choices.length() == 0) continue
-                    val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
+                    obj.optJSONObject("error")?.let {
+                        error(it.optString("message", "服务返回错误").take(400))
+                        return
+                    }
+                    val choice = obj.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    if (!choice.isNull("finish_reason")) complete = true
+                    val delta = choice.optJSONObject("delta") ?: continue
                     val think = delta.optString("reasoning_content", "")
                     if (think.isNotEmpty()) {
                         thinkAll.append(think)
@@ -131,6 +137,8 @@ class LlmClient {
                     } else {
                         error("只收到思考内容、没有正文。本地模型可能需要更长输出上限，或在附加参数里关掉 thinking。")
                     }
+                } else if (!complete) {
+                    error("连接已结束，但没有收到生成结束标记。")
                 } else {
                     emit("__onDone", sb.toString())
                 }

@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private val io = Executors.newCachedThreadPool()
     private val llm = LlmClient()
+    private val modelProbe = LlmClient(readTimeoutSeconds = 20, callTimeoutSeconds = 30)
     private var topicId = 0
     private var pendingNewTopic = false
     private var pendingText: String? = null
@@ -213,6 +214,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         llm.cancel()
+        modelProbe.cancel()
         io.shutdownNow()
     }
 
@@ -393,7 +395,28 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun chat(requestId: Int, payload: String) {
             val generation = llm.begin()
-            io.execute { llm.run(this@MainActivity, requestId, generation, payload) }
+            io.execute {
+                llm.run(generation, payload) { handler, text ->
+                    js("window.$handler && window.$handler($requestId, ${JSONObject.quote(text)})")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun testModel(requestId: Int, payload: String) {
+            val generation = modelProbe.begin()
+            io.execute {
+                modelProbe.run(generation, payload) { handler, text ->
+                    if (handler == "__onDone" || handler == "__onError") {
+                        js("window.__onModelTest($requestId, ${handler == "__onDone"}, ${JSONObject.quote(text)})")
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelModelTest() {
+            modelProbe.cancel()
         }
 
         @JavascriptInterface

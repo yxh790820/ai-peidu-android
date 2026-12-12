@@ -300,6 +300,12 @@ html.float-mode #dragBar{ display:flex }
     <div class="field"><label>模型名</label><input id="fModel" placeholder="deepseek-flash"></div>
     <div class="field"><label>API Key</label><input id="fKey" type="password" placeholder="sk-..."></div>
     <div class="field"><label>附加请求参数 (JSON)</label><textarea id="fParams" placeholder='{"thinking":{"type":"disabled"}}'></textarea></div>
+    <div class="msgactions">
+      <button id="testText" type="button">测试文字</button>
+      <button id="testImage" type="button">测试识图</button>
+    </div>
+    <div id="testTextResult" role="status" style="white-space:pre-wrap"></div>
+    <div id="testImageResult" role="status" style="white-space:pre-wrap"></div>
 
     <div class="field">
       <label>字号 <span id="fsVal"></span></label>
@@ -417,6 +423,7 @@ migratePrompts();
 var messages = [];      // [{role, content}]
 var busy = false, curText = '', curThink = '', curEl = null, curBubble = null;
 var requestId = 0, autoSendTimer = null, curServiceName = '';
+var pendingTurn = null, retryButton = null;
 var quote = '', quoteImg = '';
 var curWikiTitles = '';   // 这一轮用到的维基条目名，答完贴在气泡上方
 var t0 = 0, tickTimer = null, rafPending = false, lastRender = 0;
@@ -792,14 +799,14 @@ function wikiLookupAsync(sources, q){
   });
 }
 
-async function send(){
+async function send(retry){
   if(busy) return;
   clearTimeout(autoSendTimer); autoSendTimer = null;
-  var q = inputEl.value.trim();
-  var img = quoteImg;
-  if(!q && !img && !quote) return;
-  if(!q && quote){ q = quote; }
-  var p = promptByName(cfg.prompt);
+  var q = retry ? retry.question : (inputEl.value.trim() || quote);
+  var img = retry ? retry.image : quoteImg;
+  if(!q && !img) return;
+  var p = retry ? retry.prompt : promptByName(cfg.prompt);
+  if(retryButton){ retryButton.remove(); retryButton = null; }
   var service = svc();
   var payload = {
     base: service.base, key: service.key, model: service.model,
@@ -818,9 +825,15 @@ async function send(){
   curWikiTitles = '';
   busy = true;
   setHint('发送中…', true);
-  addMsg('user', q, img);
-  inputEl.value = ''; autoGrow();
-  clearQuote();
+  curText = ''; curThink = ''; curEl = null; curBubble = null;
+  var turn = retry;
+  if(!turn){
+    turn = {question: imgOnly ? '' : q, image: img, prompt: p};
+    addMsg('user', q, img);
+    inputEl.value = ''; autoGrow();
+    clearQuote();
+  }
+  pendingTurn = turn;
   scrollBottom();
   sendEl.textContent = '停止'; sendEl.classList.add('stop');
 
@@ -853,11 +866,7 @@ async function send(){
     else if(!onWikis.length) why = '没有可用的维基源：到 ⚙ 里把「维基源」打钩。';
     else why = '维基里没查到「' + q + '」。这次查过：' + onWikis.map(function(x){ return x.name; }).join('、') +
                '。本地 Kiwix 要先确认 NAS 开着（同一个 WiFi）；官方维基要能连外网。也可以换个词再试。';
-    addMsg('ai', why);
-    setHint('已拦截 · 没拿到维基资料', false);
-    busy = false;
-    sendEl.textContent = '发送'; sendEl.classList.remove('stop');
-    scrollBottom();
+    window.__onError(id, why);
     return;
   }
 
@@ -870,8 +879,7 @@ async function send(){
   body = wikiNote + body;
   if(!busy) return;
 
-  messages.push({role:'user', content: buildUserContent(body, img)});
-  chatEl.appendChild(document.createElement('hr')).style.cssText='border:0';
+  turn.context = {role:'user', content: buildUserContent(body, img)};
 
   curText=''; curThink='';
   curEl = document.createElement('div');
@@ -896,7 +904,7 @@ async function send(){
   payload.messages = [{
     role: 'system',
     content: (p.system || '') + (imgOnly ? '\n\n【注意】这条消息只有一张图片、没有用户文字。请直接处理图片里的内容本身，不要把上面那句指令文字当作要处理的对象。' : '')
-  }].concat(messages.map(function(m){ return {role: m.role, content: m.content}; }));
+  }].concat(messages.map(function(m){ return {role: m.role, content: m.content}; }), turn.context);
   try{ PeiduBridge.chat(id, JSON.stringify(payload)); }
   catch(e){ window.__onError(id, '桥接不可用：' + e); }
   return false;
@@ -920,7 +928,36 @@ function stop(){
   requestId++;
   rafPending = false;
   try{ PeiduBridge.stop(); }catch(e){}
+  showRetry('已停止');
   finish(true);
+}
+function showRetry(message){
+  var turn = pendingTurn;
+  if(!turn) return;
+  pendingTurn = null;
+  if(!curBubble){
+    curBubble = addMsg('ai', '');
+    curEl = curBubble.parentElement;
+  }
+  if(curText) curBubble.innerHTML = renderRich(curText);
+  var detail = document.createElement('div');
+  detail.style.cssText = 'color:#e5484d;font-size:14px;margin-top:6px;white-space:pre-wrap';
+  detail.textContent = message;
+  curBubble.appendChild(detail);
+  var answerEl = curEl;
+  var actions = document.createElement('div');
+  actions.className = 'msgactions';
+  var button = document.createElement('button');
+  button.textContent = '重试';
+  button.onclick = function(){
+    if(busy || retryButton !== button) return;
+    answerEl.remove();
+    send(turn);
+  };
+  actions.appendChild(button);
+  answerEl.appendChild(actions);
+  retryButton = button;
+  scrollBottom();
 }
 function finish(aborted){
   busy = false;
@@ -981,18 +1018,20 @@ function saveMsgs(){
 function restoreMsgs(){
   try{
     var s = JSON.parse(localStorage.getItem('peidu.msgs') || '[]');
-    if(!s || !s.length) return;
+    if(!Array.isArray(s) || !s.length) return;
     var prevUser = null;
     s.forEach(function(m){
-      var txt = typeof m.content === 'string' ? m.content
-        : (m.content || []).map(function(c){ return c.text || ''; }).filter(Boolean).join('');
-      if(!txt) return;
-      addMsg(m.role, txt);
-      var el = chatEl.lastElementChild;
-      if(m.role === 'user') prevUser = m;
-      else if(m.role === 'assistant' && el) addActions(el, txt, prevUser, m.service);
+      if(m.role === 'user'){
+        prevUser = m;
+      }else if(m.role === 'assistant' && prevUser && typeof m.content === 'string'){
+        var parts = turnParts(prevUser);
+        addMsg('user', parts.txt, parts.img);
+        var bubble = addMsg(m.role, m.content);
+        addActions(bubble.parentElement, m.content, prevUser, m.service);
+        messages.push(prevUser, m);
+        prevUser = null;
+      }
     });
-    messages = s;
   }catch(e){}
 }
 function clearMsgs(){
@@ -1000,15 +1039,13 @@ function clearMsgs(){
   try{ localStorage.removeItem('peidu.msgs'); }catch(e){}
 }
 window.__onDone = function(id, full){
-  if(!busy || id !== requestId) return;
+  if(!busy || id !== requestId || !pendingTurn) return;
   if(full) curText = full;
   curBubble.innerHTML = renderRich(curText);
   curWikiTitles = '';
-  messages.push({role:'assistant', content: curText, service: curServiceName});
-  var lastUser = null;
-  for(var i = messages.length - 2; i >= 0; i--){
-    if(messages[i].role === 'user'){ lastUser = messages[i]; break; }
-  }
+  var lastUser = pendingTurn.context;
+  pendingTurn = null;
+  messages.push(lastUser, {role:'assistant', content: curText, service: curServiceName});
   addActions(curEl, curText, lastUser, curServiceName);
   finish(false);
   saveMsgs();
@@ -1079,13 +1116,7 @@ if(noteDirBtnEl) noteDirBtnEl.onclick = function(){
 window.__onError = function(id, msg){
   if(!busy || id !== requestId) return;
   curWikiTitles = '';
-  var d = document.createElement('div');
-  d.style.cssText = 'color:#e5484d;font-size:14px;margin-top:6px;white-space:pre-wrap';
-  d.textContent = '⚠ ' + msg;
-  if(curBubble){
-    if(!curText) curBubble.innerHTML = '';
-    curBubble.appendChild(d);
-  }
+  showRetry(msg);
   finish(true);
   hintEl.textContent = '';
 };
@@ -1148,6 +1179,7 @@ inputEl.addEventListener('input', autoGrow);
 
 /* ---------- 设置面板 ---------- */
 function fillSheet(){
+  clearModelTests();
   var s = svc();
   refreshBall();
   refreshNoteDir();
@@ -1415,17 +1447,81 @@ function armDelete(btn, fn){
 function toastMsg(msg){
   try{ PeiduBridge.toast(msg); }catch(e){}
 }
+var modelTestId = 0, modelTest = null;
+function clearModelTests(){
+  if(modelTest){
+    modelTest = null;
+    try{ PeiduBridge.cancelModelTest(); }catch(e){}
+  }
+  $('#testTextResult').textContent = '';
+  $('#testImageResult').textContent = '';
+  $('#testText').disabled = $('#testImage').disabled = false;
+}
+function readServiceParams(){
+  var text = $('#fParams').value.trim();
+  var params = text ? JSON.parse(text) : {};
+  if(!params || typeof params !== 'object' || Array.isArray(params)) throw Error('附加参数需为 JSON 对象');
+  return params;
+}
+function testModel(image){
+  var label = image ? '识图' : '文字';
+  var result = $(image ? '#testImageResult' : '#testTextResult');
+  var base = $('#fBase').value.trim(), model = $('#fModel').value.trim();
+  if(!base || !model){ result.textContent = '请先填写接口地址和模型名。'; return; }
+  var params;
+  try{ params = readServiceParams(); }
+  catch(e){ result.textContent = '附加参数需为有效的 JSON 对象。'; return; }
+  delete params.model;
+  delete params.messages;
+  params.stream = true;
+  if(params.max_tokens === undefined && params.max_completion_tokens === undefined) params.max_tokens = 256;
+
+  var content = 'Respond with only this word: OK';
+  var expected = 'OK';
+  if(image){
+    var colors = ['RED', 'GREEN', 'BLUE'];
+    expected = colors[Math.floor(Math.random() * colors.length)];
+    var canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 128;
+    var ctx = canvas.getContext('2d');
+    ctx.fillStyle = expected.toLowerCase();
+    ctx.fillRect(0, 0, 128, 128);
+    content = buildUserContent('What color is the image? Answer with one English word: RED, GREEN or BLUE.', canvas.toDataURL('image/png'));
+  }
+  var id = ++modelTestId;
+  modelTest = {id:id, expected:expected, label:label, result:result};
+  result.textContent = label + '测试中…';
+  $('#testText').disabled = $('#testImage').disabled = true;
+  try{
+    PeiduBridge.testModel(id, JSON.stringify({
+      base:base, key:$('#fKey').value.trim(), model:model, params:params,
+      messages:[{role:'user', content:content}]
+    }));
+  }catch(e){ window.__onModelTest(id, false, '测试入口不可用'); }
+}
+window.__onModelTest = function(id, ok, text){
+  if(!modelTest || modelTest.id !== id) return;
+  var test = modelTest;
+  modelTest = null;
+  $('#testText').disabled = $('#testImage').disabled = false;
+  var answer = text.trim().replace(/[.!。！]+$/, '').toUpperCase();
+  test.result.textContent = test.label + (!ok ? '失败 · ' + text
+    : answer === test.expected ? '通过' : '收到回复，未通过校验 · ' + text.slice(0, 120));
+};
+$('#testText').onclick = function(){ testModel(false); };
+$('#testImage').onclick = function(){ testModel(true); };
+['#fBase', '#fModel', '#fKey', '#fParams'].forEach(function(selector){
+  $(selector).addEventListener('input', clearModelTests);
+});
 $('#btnCfg').onclick = function(){ fillSheet(); $('#mask').classList.remove('hidden'); };
 $('#cfgClose').onclick = function(){
   var s = svc();
   s.base = $('#fBase').value.trim();
   s.model = $('#fModel').value.trim();
   s.key = $('#fKey').value.trim();
-  var pt = $('#fParams').value.trim();
-  if(pt){
-    try{ s.params = JSON.parse(pt); }
-    catch(e){ toastMsg('附加参数不是合法 JSON，已保留原值'); }
-  } else s.params = {};
+  try{ s.params = readServiceParams(); }
+  catch(e){ toastMsg('附加参数需为 JSON 对象，已保留原值'); }
+  clearModelTests();
   saveCfg();
   refreshModelSelect();
   $('#mask').classList.add('hidden');
@@ -1465,6 +1561,7 @@ window.__newTopic = function(keepScreenshot){
   if(busy) stop();
   closeCrop(keepScreenshot);
   clearMsgs(); chatEl.innerHTML = ''; clearQuote();
+  pendingTurn = null; retryButton = null;
   curText = ''; curThink = ''; curEl = null; curBubble = null; curWikiTitles = '';
   setHint('', false); inputEl.value = ''; autoGrow();
 };
